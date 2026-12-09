@@ -1,8 +1,10 @@
-"""MCP server exposing Docker triage tools over stdio.
+"""MCP server exposing Docker triage tools over stdio (MCP Python SDK v2).
 
 Run directly (the client launches it as a subprocess):  python mcp_servers/docker/server.py
-Debug with the Inspector:                              mcp dev mcp_servers/docker/server.py
+Debug with the Inspector:
+    npx -y @modelcontextprotocol/inspector@2.13.0 "$(which python)" mcp_servers/docker/server.py
 """
+import difflib
 import logging
 import sys
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,7 @@ mcp = MCPServer("docker")
 
 MAX_LOG_CHARS = 6000  # ~1,500 tokens; keeps tool output inside the 8K context budget
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+EXITED_STATES = ("exited", "dead")
 
 ContainerName = Annotated[str, Field(description="Container name or ID, e.g. 'payments'")]
 
@@ -44,12 +47,15 @@ def _client() -> docker.DockerClient:
 
 
 def _get(name: str):
-    """Look up a container; on a miss, tell the model which names DO exist so it can retry."""
+    """Look up a container; on a miss, suggest close matches instead of listing everything."""
     try:
         return _client().containers.get(name)
     except NotFound:
         existing = [c.name for c in _client().containers.list(all=True)]
-        raise ToolError(f"No container named '{name}'. Existing containers: {existing}") from None
+        close = difflib.get_close_matches(name, existing, n=3, cutoff=0.6)
+        hint = (f"Did you mean: {close}?" if close
+                else f"{len(existing)} containers exist; call list_containers to see them.")
+        raise ToolError(f"No container named '{name}'. {hint}") from None
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -59,15 +65,17 @@ def list_containers(
     """List Docker containers with status, exit code, restart count and health.
 
     Start here when you don't know which containers exist or the user gives only a partial name.
+    exit_code is null while a container is running.
     """
     out = []
     for c in _client().containers.list(all=include_stopped):
         state = c.attrs["State"]
+        exited = state["Status"] in EXITED_STATES
         out.append({
             "name": c.name,
             "image": c.attrs["Config"]["Image"],
             "status": state["Status"],
-            "exit_code": state["ExitCode"],
+            "exit_code": state["ExitCode"] if exited else None,  # 0 on a running container is a default, not a result
             "restart_count": c.attrs.get("RestartCount", 0),
             "health": state.get("Health", {}).get("Status"),
         })
@@ -81,21 +89,23 @@ def inspect_container(name: ContainerName) -> dict:
 
     Use this FIRST to diagnose a crash or restart loop. Exit code 137 with oom_killed=true means it ran
     out of memory. A non-zero exit with oom_killed=false means the application itself failed; read its
-    logs next. Environment variable values are hidden; only their names are returned.
+    logs next. exit_code and finished_at are null while the container is running.
+    Environment variable values are hidden; only their names are returned.
     """
     c = _get(name)
     a, state, host = c.attrs, c.attrs["State"], c.attrs["HostConfig"]
+    exited = state["Status"] in EXITED_STATES
     mem_limit = host.get("Memory") or 0
     return {
         "name": c.name,
         "image": a["Config"]["Image"],
         "command": a["Config"].get("Cmd"),
         "status": state["Status"],
-        "exit_code": state["ExitCode"],
+        "exit_code": state["ExitCode"] if exited else None,
         "oom_killed": state["OOMKilled"],
         "error": state.get("Error") or None,
         "started_at": state["StartedAt"],
-        "finished_at": state["FinishedAt"],
+        "finished_at": state["FinishedAt"] if exited else None,  # placeholder date while running
         "restart_count": a.get("RestartCount", 0),
         "restart_policy": host.get("RestartPolicy", {}).get("Name") or "no",
         "memory_limit_mb": round(mem_limit / 2**20) if mem_limit else "unlimited",
